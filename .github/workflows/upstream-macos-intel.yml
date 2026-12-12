@@ -41,8 +41,8 @@ jobs:
         id: releases
         env:
           GH_TOKEN: ${{ github.token }}
-          REQUESTED_TAG: ${{ inputs.upstream_tag || (github.event_name == 'push' && 'dsh-v0.3.0-rc.1') || '' }}
-          ARTIFACT_RUN_ID: ${{ inputs.artifact_run_id || (github.event_name == 'push' && '48997145569') || '' }}
+          REQUESTED_TAG: ${{ inputs.upstream_tag }}
+          ARTIFACT_RUN_ID: ${{ inputs.artifact_run_id }}
         run: |
           set -euo pipefail
           if [[ -n "$REQUESTED_TAG" && ! "$REQUESTED_TAG" =~ $TAG_PATTERN ]]; then
