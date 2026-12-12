@@ -197,11 +197,11 @@ jobs:
 
           The app is ad hoc signed. The DMG has no Apple notarization. Built-in automatic updates and the native Computer Use helper are unavailable in this build.
 
-          GitHub's generated source archives contain the fork's workflow checkout. The upstream release links to the source used for this DMG.
+          GitHub's generated source archives contain a snapshot of this fork. The upstream release links to the source used for this DMG.
 
           [GitHub Actions build]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID)
           NOTES
-              gh release create "$release_tag" --target "$GITHUB_SHA" --draft --prerelease="$prerelease" \
+              gh release create "$release_tag" --draft --prerelease="$prerelease" \
                 --title "DSH $version · macOS Intel" --notes-file "$notes"
             fi
             gh release upload "$release_tag" --clobber \
