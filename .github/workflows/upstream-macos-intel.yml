@@ -1,0 +1,216 @@
+name: Release upstream macOS Intel DMG
+
+on:
+  schedule:
+    - cron: '23 */6 * * *'
+  workflow_dispatch:
+    inputs:
+      upstream_tag:
+        description: 'Published upstream dsh-v* tag. Leave empty to check for pending releases.'
+        type: string
+  push:
+    branches: [master]
+    paths: [.github/workflows/upstream-macos-intel.yml]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: upstream-macos-intel
+  cancel-in-progress: false
+
+env:
+  UPSTREAM_REPO: deepseek-ai/deepseek-harness
+  # Start with 0.3.0-rc.1. Earlier releases can be requested manually.
+  TRACK_FROM: '2026-12-12T12:06:13Z'
+  TAG_PATTERN: '^dsh-v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$'
+
+jobs:
+  plan:
+    if: github.repository == 'lzq420241/deepseek-harness' && github.ref_name == github.event.repository.default_branch
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      matrix: ${{ steps.releases.outputs.matrix }}
+    steps:
+      - name: Find upstream releases missing Intel installers
+        id: releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REQUESTED_TAG: ${{ inputs.upstream_tag }}
+        run: |
+          set -euo pipefail
+          if [[ -n "$REQUESTED_TAG" && ! "$REQUESTED_TAG" =~ $TAG_PATTERN ]]; then
+            echo '::error::Expected a published upstream tag such as dsh-v0.3.0-rc.1.'
+            exit 1
+          fi
+
+          gh api --paginate --slurp "repos/$UPSTREAM_REPO/releases?per_page=100" > "$RUNNER_TEMP/upstream-releases.json"
+          gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/releases?per_page=100" > "$RUNNER_TEMP/fork-releases.json"
+          pending=$(jq -c --arg requested "$REQUESTED_TAG" --arg since "$TRACK_FROM" --arg pattern "$TAG_PATTERN" \
+            --slurpfile fork "$RUNNER_TEMP/fork-releases.json" '
+              def ready_asset($name): any(.assets[]; .name == $name and .state == "uploaded" and .size > 0);
+              [.[][] | select(.draft == false and .published_at != null and (.tag_name | test($pattern)))]
+              | sort_by(.published_at, .id) as $upstream
+              | ($upstream | map(select(.prerelease == false)) | last | .tag_name) as $latest
+              | if $requested != "" and all($upstream[]; .tag_name != $requested) then
+                  error("No published upstream release matches " + $requested)
+                else $upstream end
+              | map(select(if $requested == "" then .published_at >= $since else .tag_name == $requested end)
+                  | .tag_name as $tag
+                  | ($tag | sub("^dsh-"; "intel-")) as $release_tag
+                  | ("deepseek-harness-" + ($tag | ltrimstr("dsh-v")) + "-mac-x64-unsigned.dmg") as $dmg
+                  | select(all($fork[0][][]; .tag_name != $release_tag or .draft
+                      or (ready_asset($dmg) and ready_asset($dmg + ".sha256") | not)))
+                  | {tag: $tag, release_tag: $release_tag, prerelease, latest: ($tag == $latest)})
+              | reverse | .[:4]
+            ' "$RUNNER_TEMP/upstream-releases.json")
+
+          if [[ "$pending" != '[]' ]]; then
+            : > "$RUNNER_TEMP/intel-matrix.jsonl"
+            while IFS= read -r release; do
+              tag=$(jq -r .tag <<< "$release")
+              sha=$(gh api "repos/$UPSTREAM_REPO/commits/$tag" --jq .sha)
+              [[ "$sha" =~ ^[0-9a-f]{40}$ ]]
+              jq -c --arg sha "$sha" '. + {sha: $sha}' <<< "$release" >> "$RUNNER_TEMP/intel-matrix.jsonl"
+            done < <(jq -c '.[]' <<< "$pending")
+            matrix=$(jq -cs '{include: .}' "$RUNNER_TEMP/intel-matrix.jsonl")
+            printf 'matrix=%s\n' "$matrix" >> "$GITHUB_OUTPUT"
+            jq -r '.[].tag' <<< "$pending" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo 'No upstream releases are missing an Intel installer.' >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+  build:
+    name: Build ${{ matrix.tag }} on Intel
+    needs: plan
+    if: needs.plan.outputs.matrix != ''
+    runs-on: macos-15-intel
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    env:
+      UPSTREAM_TAG: ${{ matrix.tag }}
+      SOURCE_SHA: ${{ matrix.sha }}
+      DSH_TELEMETRY_DISABLED: '1'
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          repository: ${{ env.UPSTREAM_REPO }}
+          ref: ${{ matrix.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@v7.0.0
+        with:
+          node-version-file: package.json
+          package-manager-cache: false
+      - uses: pnpm/action-setup@v5.0.0
+      - name: Check host and source version
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = x86_64
+          test "$(node -p 'process.arch')" = x64
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          test "$(node -p 'require("./package.json").version')" = "${UPSTREAM_TAG#dsh-v}"
+      - name: Install locked dependencies and package
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm run package:desktop:mac:x64:unsigned
+      - name: Verify the Intel DMG and prepare release files
+        run: |
+          set -euo pipefail
+          version=${UPSTREAM_TAG#dsh-v}
+          dmg="deepseek-harness-$version-mac-x64-unsigned.dmg"
+          source_dmg="apps/desktop/.desktop-build/targets/mac-x64/unsigned-artifacts/$dmg"
+          test -s "$source_dmg"
+          mountpoint=$(mktemp -d "$RUNNER_TEMP/dsh-dmg.XXXXXX")
+          hdiutil attach -readonly -nobrowse -mountpoint "$mountpoint" "$source_dmg"
+          trap 'hdiutil detach "$mountpoint"' EXIT
+          app="$mountpoint/DeepSeek Harness.app/Contents"
+          executable=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$app/Info.plist")
+          lipo -verify_arch x86_64 "$app/MacOS/$executable"
+
+          mkdir release-files
+          cp "$source_dmg" LICENSE THIRD_PARTY_NOTICES.md release-files/
+          git rev-parse HEAD > release-files/source-commit.txt
+          cd release-files
+          shasum -a 256 "$dmg" > "$dmg.sha256"
+      - uses: actions/upload-artifact@v7.0.1
+        with:
+          name: intel-${{ matrix.tag }}
+          path: release-files/
+          if-no-files-found: error
+          compression-level: 0
+          overwrite: true
+          retention-days: 7
+      - uses: actions/upload-artifact@v7.0.1
+        if: failure()
+        with:
+          name: packaging-events-${{ matrix.tag }}
+          path: apps/desktop/.desktop-build/packaging-runs/**/events.jsonl
+          include-hidden-files: true
+          if-no-files-found: ignore
+          overwrite: true
+          retention-days: 7
+
+  publish:
+    needs: [plan, build]
+    if: ${{ !cancelled() && (needs.build.result == 'success' || needs.build.result == 'failure') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v5
+        with:
+          pattern: intel-dsh-v*
+          path: packages-to-publish
+      - name: Publish verified installers to this fork
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          BUILD_MATRIX: ${{ needs.plan.outputs.matrix }}
+        run: |
+          set -euo pipefail
+          while IFS=$'\t' read -r tag release_tag sha prerelease latest; do
+            files="packages-to-publish/intel-$tag"
+            if [[ ! -d "$files" ]]; then
+              continue
+            fi
+            version=${tag#dsh-v}
+            dmg="deepseek-harness-$version-mac-x64-unsigned.dmg"
+            test "$(cat "$files/source-commit.txt")" = "$sha"
+            (cd "$files" && sha256sum --strict --check "$dmg.sha256")
+
+            release=$(gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
+              | jq -c --arg tag "$release_tag" '[.[][] | select(.tag_name == $tag)] | first // null')
+            if jq -e --arg dmg "$dmg" '
+              . as $release | .draft == false and
+              all([$dmg, ($dmg + ".sha256")][]; . as $name |
+                any($release.assets[]; .name == $name and .state == "uploaded" and .size > 0))
+              ' <<< "$release" > /dev/null; then
+              continue
+            fi
+
+            if [[ "$release" == null ]]; then
+              notes="$RUNNER_TEMP/intel-release-notes.md"
+              cat > "$notes" <<NOTES
+          Unofficial macOS Intel (x86_64) build from [$tag](https://github.com/$UPSTREAM_REPO/releases/tag/$tag) at commit $sha.
+
+          The app is ad hoc signed. The DMG has no Apple notarization. Built-in automatic updates and the native Computer Use helper are unavailable in this build.
+
+          GitHub's generated source archives contain the fork's workflow checkout. The upstream release links to the source used for this DMG.
+
+          [GitHub Actions build]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID)
+          NOTES
+              gh release create "$release_tag" --target "$GITHUB_SHA" --draft --prerelease="$prerelease" \
+                --title "DSH $version · macOS Intel" --notes-file "$notes"
+            fi
+            gh release upload "$release_tag" --clobber \
+              "$files/$dmg" "$files/$dmg.sha256" "$files/LICENSE" "$files/THIRD_PARTY_NOTICES.md"
+            if [[ "$release" == null ]] || jq -e .draft <<< "$release" > /dev/null; then
+              gh release edit "$release_tag" --draft=false --prerelease="$prerelease" --latest="$latest"
+            fi
+            printf '[%s](%s/%s/releases/tag/%s)\n' "$release_tag" "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$release_tag" >> "$GITHUB_STEP_SUMMARY"
+          done < <(jq -r '.include | reverse[] | [.tag, .release_tag, .sha, .prerelease, .latest] | @tsv' <<< "$BUILD_MATRIX")
