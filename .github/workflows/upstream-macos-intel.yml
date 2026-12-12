@@ -8,6 +8,9 @@ on:
       upstream_tag:
         description: 'Published upstream dsh-v* tag. Leave empty to check for pending releases.'
         type: string
+      artifact_run_id:
+        description: 'Reuse a verified installer from this workflow run ID. Also fill in upstream_tag.'
+        type: string
   push:
     branches: [master]
     paths: [.github/workflows/upstream-macos-intel.yml]
@@ -32,16 +35,22 @@ jobs:
     timeout-minutes: 5
     outputs:
       matrix: ${{ steps.releases.outputs.matrix }}
+      artifact_run_id: ${{ steps.releases.outputs.artifact_run_id }}
     steps:
       - name: Find upstream releases missing Intel installers
         id: releases
         env:
           GH_TOKEN: ${{ github.token }}
-          REQUESTED_TAG: ${{ inputs.upstream_tag }}
+          REQUESTED_TAG: ${{ inputs.upstream_tag || (github.event_name == 'push' && 'dsh-v0.3.0-rc.1') || '' }}
+          ARTIFACT_RUN_ID: ${{ inputs.artifact_run_id || (github.event_name == 'push' && '48997145569') || '' }}
         run: |
           set -euo pipefail
           if [[ -n "$REQUESTED_TAG" && ! "$REQUESTED_TAG" =~ $TAG_PATTERN ]]; then
             echo '::error::Expected a published upstream tag such as dsh-v0.3.0-rc.1.'
+            exit 1
+          fi
+          if [[ -n "$ARTIFACT_RUN_ID" && ( -z "$REQUESTED_TAG" || ! "$ARTIFACT_RUN_ID" =~ ^[0-9]+$ ) ]]; then
+            echo '::error::Reusing an installer requires a numeric artifact_run_id and an upstream_tag.'
             exit 1
           fi
 
@@ -76,6 +85,7 @@ jobs:
             done < <(jq -c '.[]' <<< "$pending")
             matrix=$(jq -cs '{include: .}' "$RUNNER_TEMP/intel-matrix.jsonl")
             printf 'matrix=%s\n' "$matrix" >> "$GITHUB_OUTPUT"
+            printf 'artifact_run_id=%s\n' "$ARTIFACT_RUN_ID" >> "$GITHUB_OUTPUT"
             jq -r '.[].tag' <<< "$pending" >> "$GITHUB_STEP_SUMMARY"
           else
             echo 'No upstream releases are missing an Intel installer.' >> "$GITHUB_STEP_SUMMARY"
@@ -84,7 +94,7 @@ jobs:
   build:
     name: Build ${{ matrix.tag }} on Intel
     needs: plan
-    if: needs.plan.outputs.matrix != ''
+    if: needs.plan.outputs.matrix != '' && needs.plan.outputs.artifact_run_id == ''
     runs-on: macos-15-intel
     timeout-minutes: 180
     strategy:
@@ -156,30 +166,43 @@ jobs:
 
   publish:
     needs: [plan, build]
-    if: ${{ !cancelled() && (needs.build.result == 'success' || needs.build.result == 'failure') }}
+    if: ${{ !cancelled() && needs.plan.outputs.matrix != '' && (needs.build.result == 'success' || needs.build.result == 'failure' || needs.plan.outputs.artifact_run_id != '') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:
       contents: write
+      actions: read
     steps:
       - uses: actions/download-artifact@v5
         with:
-          pattern: intel-dsh-v*
+          pattern: ${{ needs.plan.outputs.artifact_run_id != '' && format('intel-{0}', fromJSON(needs.plan.outputs.matrix).include[0].tag) || 'intel-dsh-v*' }}
           path: packages-to-publish
+          github-token: ${{ github.token }}
+          run-id: ${{ needs.plan.outputs.artifact_run_id || github.run_id }}
       - name: Publish verified installers to this fork
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           BUILD_MATRIX: ${{ needs.plan.outputs.matrix }}
+          BUILD_RESULT: ${{ needs.build.result }}
+          ARTIFACT_RUN_ID: ${{ needs.plan.outputs.artifact_run_id || github.run_id }}
         run: |
           set -euo pipefail
           while IFS=$'\t' read -r tag release_tag sha prerelease latest; do
-            files="packages-to-publish/intel-$tag"
-            if [[ ! -d "$files" ]]; then
-              continue
-            fi
             version=${tag#dsh-v}
             dmg="deepseek-harness-$version-mac-x64-unsigned.dmg"
+            files="packages-to-publish/intel-$tag"
+            # download-artifact extracts a single match directly into its destination.
+            if [[ ! -d "$files" && -f "packages-to-publish/$dmg" ]]; then
+              files=packages-to-publish
+            fi
+            if [[ ! -d "$files" ]]; then
+              if [[ "$BUILD_RESULT" != failure ]]; then
+                echo "::error::No verified installer found for $tag in workflow run $ARTIFACT_RUN_ID."
+                exit 1
+              fi
+              continue
+            fi
             test "$(cat "$files/source-commit.txt")" = "$sha"
             (cd "$files" && sha256sum --strict --check "$dmg.sha256")
 
@@ -202,7 +225,7 @@ jobs:
 
           GitHub's generated source archives contain a snapshot of this fork. The upstream release links to the source used for this DMG.
 
-          [GitHub Actions build]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID)
+          [GitHub Actions build]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$ARTIFACT_RUN_ID)
           NOTES
               gh release create "$release_tag" --draft --prerelease="$prerelease" \
                 --title "DSH $version · macOS Intel" --notes-file "$notes"
