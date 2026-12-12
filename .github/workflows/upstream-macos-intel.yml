@@ -8,6 +8,9 @@ on:
       upstream_tag:
         description: 'Published upstream dsh-v* tag. Leave empty to check for pending releases.'
         type: string
+  push:
+    branches: [master]
+    paths: [.github/workflows/upstream-macos-intel.yml]
 
 permissions:
   contents: read
@@ -126,7 +129,7 @@ jobs:
           trap 'hdiutil detach "$mountpoint"' EXIT
           app="$mountpoint/DeepSeek Harness.app/Contents"
           executable=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$app/Info.plist")
-          lipo -verify_arch x86_64 "$app/MacOS/$executable"
+          lipo "$app/MacOS/$executable" -verify_arch x86_64
 
           mkdir release-files
           cp "$source_dmg" LICENSE THIRD_PARTY_NOTICES.md release-files/
