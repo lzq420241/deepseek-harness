@@ -1,8 +1,6 @@
-name: Release upstream macOS Intel DMG
+name: Legacy unsigned macOS Intel DMG
 
 on:
-  schedule:
-    - cron: '23 */6 * * *'
   workflow_dispatch:
     inputs:
       upstream_tag:
@@ -11,9 +9,6 @@ on:
       artifact_run_id:
         description: 'Reuse a verified installer from this workflow run ID. Also fill in upstream_tag.'
         type: string
-  push:
-    branches: [master]
-    paths: [.github/workflows/upstream-macos-intel.yml]
 
 permissions:
   contents: read
